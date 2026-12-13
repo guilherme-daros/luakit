@@ -16,7 +16,10 @@ if(NOT cxx_result EQUAL 0)
   set(failed TRUE)
 endif()
 
-execute_process(COMMAND "${STYLUA}" --check ${LUA_FILES} RESULT_VARIABLE lua_result)
+# StyLua looks for its config in the working directory, which here is the build
+# tree, so it has to be named or the check expects StyLua's default tabs.
+execute_process(COMMAND "${STYLUA}" --config-path "@CMAKE_CURRENT_SOURCE_DIR@/stylua.toml" --check ${LUA_FILES}
+                RESULT_VARIABLE lua_result)
 if(NOT lua_result EQUAL 0)
   set(failed TRUE)
 endif()

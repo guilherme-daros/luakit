@@ -148,7 +148,7 @@ if(CLANG_FORMAT_EXECUTABLE AND STYLUA_EXECUTABLE)
   add_custom_target(
     format
     COMMAND "${CLANG_FORMAT_EXECUTABLE}" -i ${LUNA_FORMAT_CXX}
-    COMMAND "${STYLUA_EXECUTABLE}" ${LUNA_FORMAT_LUA}
+    COMMAND "${STYLUA_EXECUTABLE}" --config-path "${CMAKE_CURRENT_SOURCE_DIR}/stylua.toml" ${LUNA_FORMAT_LUA}
     COMMENT "Formatting C++ (.clang-format) and Lua (stylua.toml)"
     VERBATIM)
 
