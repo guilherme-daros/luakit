@@ -143,8 +143,18 @@ Any name that is not a method or a property becomes per-instance state on the
 object, so a mod can stash its own data on someone else's entity:
 
 ```lua
-goblin.my_mod_state = { aggro = true }   -- kept with the object, collected with it
+goblin.my_mod_state = { aggro = true }   -- kept with the object
 ```
+
+How long it lasts follows who owns the object:
+
+- **Borrowed** (a pointer or reference from the host): until the host calls
+  `invalidate()`, even if no script holds the object meanwhile. **Call it for
+  every such object you destroy**, or what was stored is never freed, and a new
+  object at the same address inherits it.
+- **Owned or unique** (Lua destroys it): as long as the object.
+- **Shared**: only while Lua holds a reference. Keeping it longer would keep the
+  object alive for ever.
 
 ### Inheritance
 
@@ -254,9 +264,9 @@ a field a script set on it is still there next time. That holds however the
 pointer was spelled: a `Creature` handed out as an `Entity *` arrives as the
 same Lua object the `Creature *` did, with the derived methods and fields
 present. (That needs RTTI, which is detected; without it a base pointer stays
-the base type.) If the host has to destroy
-something a script can still reach, `Userdata<T>::invalidate` severs it: the
-next use says `used after finalization` instead of reading freed memory. It
+the base type.) When the host destroys an object it lent, it calls
+`Userdata<T>::invalidate`: a script still holding it gets `used after
+finalization` instead of reading freed memory, and its stored fields are freed. It
 finds the handle whether the object was pushed as that class, a base of it or a
 class derived from it.
 

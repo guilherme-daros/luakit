@@ -233,6 +233,33 @@ auto visit_handles(core::State *L, const void *cache, const void *views, const v
   core::pop(L, 1);
 }
 
+// Borrowed boxes a script has stored fields on. The identity cache is weak, so
+// without a strong reference the userdata, and the fields with it, would go as
+// soon as Lua dropped its last handle, though the host's object lives on.
+inline auto pinned_key() noexcept -> const void * {
+  static const char key = 0;
+  return &key;
+}
+
+// Holds the userdata at `idx` alive, or lets it go. `idx` must be absolute.
+inline auto set_pinned(core::State *L, int idx, bool pinned) -> void {
+  if (core::rawgetp(L, core::REGISTRYINDEX, pinned_key()) != core::TTABLE) {
+    core::pop(L, 1);  // the nil
+    if (!pinned) return;
+    core::createtable(L, 0, 1);
+    core::pushvalue(L, -1);
+    core::rawsetp(L, core::REGISTRYINDEX, pinned_key());
+  }
+  core::pushvalue(L, idx);
+  if (pinned) {
+    core::pushboolean(L, 1);
+  } else {
+    core::pushnil(L);
+  }
+  core::rawset(L, -3);
+  core::pop(L, 1);
+}
+
 // Private fields kept in every class metatable, addressed by light userdata so
 // that nothing a script writes can collide with them. Shared across all types,
 // unlike type_key, because they name a slot rather than a type.
@@ -563,6 +590,10 @@ struct Userdata {
 
   // Severs Lua's view of an object the host is about to destroy.
   //
+  // Call it for every borrowed object you destroy. Fields a script stored on one
+  // are kept until this is called, and a new object at the same address would
+  // otherwise inherit them.
+  //
   // The deal a borrowed box makes is that the host keeps the object alive for
   // as long as a script can reach it. Sometimes the host cannot: an entity
   // dies mid-frame while a mod still holds it. This is the way out. The
@@ -601,6 +632,7 @@ struct Userdata {
 
       b->live = false;
       b->ptr = nullptr;
+      detail::set_pinned(S, core::gettop(S), false);
     });
   }
 
@@ -926,6 +958,8 @@ struct Userdata {
 
     b->payload = mem;
     b->mode = Ownership::shared;
+    // It now keeps the object alive itself, so pinning it would leak both.
+    detail::set_pinned(L, core::gettop(L), false);
   }
 
   // Looks for a recorded conversion from the value's own class to T.
@@ -1010,6 +1044,8 @@ struct Userdata {
       core::createtable(L, 0, 1);
       core::pushvalue(L, -1);
       core::setiuservalue(L, 1, 1);
+      const auto *b = static_cast<BoxHeader *>(core::touserdata(L, 1));
+      if (b->live && b->mode == Ownership::borrowed) detail::set_pinned(L, 1, true);
     }
     core::pushvalue(L, 2);
     core::pushvalue(L, 3);
