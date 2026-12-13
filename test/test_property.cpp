@@ -206,6 +206,67 @@ auto test_stashed_state_survives_collection() -> void {
   CHECK_OK(h.lua.script("assert(kept.payload.deep == 'value')"));
 }
 
+// The case that matters for a game: the script keeps no handle of its own, and
+// the host pushes the same entity again next frame.
+auto test_borrowed_state_outlives_the_handle() -> void {
+  t::section("stashed state on a borrowed object survives with no handle held");
+  Host h;
+  core::State *L = h.lua.raw();
+  Entity local;
+
+  auto lend = [&] {
+    luakit::Userdata<Entity>::push_ref(L, &local);
+    core::setglobal(L, "e");
+  };
+  auto drop = [&] { CHECK_OK(h.lua.script("e = nil collectgarbage() collectgarbage()")); };
+
+  lend();
+  CHECK_OK(h.lua.script("e.tag = 'kept'"));
+  drop();
+  lend();
+  CHECK_OK(h.lua.script("assert(e.tag == 'kept', tostring(e.tag))"));
+
+  // invalidate() ends it: the next object at this address starts clean.
+  luakit::Userdata<Entity>::invalidate(L, &local);
+  drop();
+  lend();
+  CHECK_OK(h.lua.script("assert(e.tag == nil, tostring(e.tag))"));
+}
+
+auto live_userdata(Host &h) -> int {
+  h.lua.script("collectgarbage() collectgarbage()");
+  core::State *L = h.lua.raw();
+  core::rawgetp(L, core::REGISTRYINDEX, luakit::detail::cache_key<Entity>());
+  int n = 0;
+  core::pushnil(L);
+  while (core::next(L, -2)) {
+    ++n;
+    core::pop(L, 1);
+  }
+  core::pop(L, 1);
+  return n;
+}
+
+// Only an object a script has written to is held on to, and only until the host
+// invalidates it.
+auto test_only_written_borrows_are_held() -> void {
+  t::section("reading a borrowed object does not pin its userdata");
+  Host h;
+  core::State *L = h.lua.raw();
+  Entity read_only;
+  Entity written;
+
+  luakit::Userdata<Entity>::push_ref(L, &read_only);
+  core::setglobal(L, "a");
+  luakit::Userdata<Entity>::push_ref(L, &written);
+  core::setglobal(L, "b");
+  CHECK_OK(h.lua.script("local _ = a.hp b.tag = 1 a, b = nil, nil"));
+  CHECK_EQ(live_userdata(h), 1);
+
+  luakit::Userdata<Entity>::invalidate(L, &written);
+  CHECK_EQ(live_userdata(h), 0);
+}
+
 auto test_unknown_field_is_nil() -> void {
   t::section("an unknown field reads as nil, not an error");
   Host h;
@@ -247,6 +308,8 @@ auto main() -> int {
   test_per_instance_state();
   test_per_instance_state_is_per_instance();
   test_stashed_state_survives_collection();
+  test_borrowed_state_outlives_the_handle();
+  test_only_written_borrows_are_held();
   test_unknown_field_is_nil();
   test_getter_errors_propagate();
   return t::summary();
