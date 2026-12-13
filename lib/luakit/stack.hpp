@@ -8,6 +8,7 @@
 #include <array>
 #include <concepts>
 #include <cstddef>
+#include <limits>
 #include <map>
 #include <memory>
 #include <new>
@@ -72,14 +73,29 @@ struct Stack<T> {
   static constexpr bool borrows = false;
   static auto test(core::State *L, int idx) noexcept -> bool {
     int ok = 0;
-    core::tointegerx(L, idx, &ok);
-    return ok != 0;
+    const core::Integer v = core::tointegerx(L, idx, &ok);
+    return ok != 0 && fits(v);
   }
-  static auto check(core::State *L, int idx) -> void { core::aux::checkinteger(L, idx); }
+  static auto check(core::State *L, int idx) -> void {
+    const core::Integer v = core::aux::checkinteger(L, idx);
+    if (!fits(v)) core::aux::argerror(L, idx, core::pushfstring(L, "%I is out of range", v));
+  }
   static auto get(core::State *L, int idx) noexcept -> T { return static_cast<T>(core::tointeger(L, idx)); }
   static auto push(core::State *L, T v) -> int {
     core::pushinteger(L, static_cast<core::Integer>(v));
     return 1;
+  }
+
+ private:
+  // A type as wide as Lua's integer takes any value: an unsigned one has to
+  // get back the bit pattern push() gave it.
+  static constexpr auto fits([[maybe_unused]] core::Integer v) noexcept -> bool {
+    if constexpr (sizeof(T) >= sizeof(core::Integer)) {
+      return true;
+    } else {
+      return v >= static_cast<core::Integer>(std::numeric_limits<T>::min()) &&
+             v <= static_cast<core::Integer>(std::numeric_limits<T>::max());
+    }
   }
 };
 
@@ -193,6 +209,21 @@ struct Stack<std::optional<T>> {
   }
 };
 
+namespace detail {
+
+// test() for a value inside a container. A number read as a borrowed string
+// would be converted on a temporary copy, and the view would point at a string
+// nothing keeps alive, so a borrowing element has to be one already.
+template <typename T>
+auto element_test(core::State *L, int idx) noexcept -> bool {
+  if constexpr (Stack<T>::borrows) {
+    if (core::type(L, idx) == core::TNUMBER) return false;
+  }
+  return Stack<T>::test(L, idx);
+}
+
+}  // namespace detail
+
 // A Lua sequence table. Length and element access are raw: core::rawlen and
 // core::rawgeti cannot raise, which get() requires.
 template <typename T>
@@ -207,7 +238,7 @@ struct Stack<std::vector<T>> {
     const auto n = static_cast<core::Integer>(core::rawlen(L, at));
     for (core::Integer i = 1; i <= n; ++i) {
       core::rawgeti(L, at, i);
-      const bool ok = Stack<T>::test(L, -1);
+      const bool ok = detail::element_test<T>(L, -1);
       core::pop(L, 1);
       if (!ok) return false;
     }
@@ -222,7 +253,7 @@ struct Stack<std::vector<T>> {
     const auto n = static_cast<core::Integer>(core::rawlen(L, at));
     for (core::Integer i = 1; i <= n; ++i) {
       core::rawgeti(L, at, i);
-      const bool ok = Stack<T>::test(L, -1);
+      const bool ok = detail::element_test<T>(L, -1);
       core::pop(L, 1);  // pop before raising, so the stack stays balanced
       if (!ok) {
         core::aux::argerror(L, at, core::pushfstring(L, "element %d is not a %s", static_cast<int>(i), Stack<T>::name));
@@ -270,7 +301,7 @@ namespace detail {
 template <typename E>
 auto elem_test(core::State *L, int at, std::size_t i) noexcept -> bool {
   core::rawgeti(L, at, static_cast<core::Integer>(i + 1));
-  const bool ok = Stack<E>::test(L, -1);
+  const bool ok = element_test<E>(L, -1);
   core::pop(L, 1);
   return ok;
 }
@@ -379,7 +410,7 @@ auto map_test(core::State *L, int idx) noexcept -> bool {
   core::pushnil(L);
   while (core::next(L, at)) {  // [key, value]
     core::pushvalue(L, -2);    // [key, value, key-copy]
-    const bool ok = Stack<K>::test(L, -1) && Stack<V>::test(L, -2);
+    const bool ok = element_test<K>(L, -1) && element_test<V>(L, -2);
     core::pop(L, 2);  // [key]
     if (!ok) {
       core::pop(L, 1);  // abandon the traversal
@@ -401,8 +432,8 @@ auto map_check(core::State *L, int idx) -> void {
   core::pushnil(L);
   while (core::next(L, at)) {
     core::pushvalue(L, -2);
-    const bool key_ok = Stack<K>::test(L, -1);
-    const bool value_ok = Stack<V>::test(L, -2);
+    const bool key_ok = element_test<K>(L, -1);
+    const bool value_ok = element_test<V>(L, -2);
 
     if (!key_ok || !value_ok) {
       // Nothing with a destructor is alive here: argerror longjmps, and Lua
@@ -656,22 +687,22 @@ template <Registered T>
 struct Stack<std::shared_ptr<T>> {
   static constexpr const char *name = Metatable<T>::k_name;
   static constexpr bool borrows = false;
-  static auto test(core::State *L, int idx) noexcept -> bool { return Stack<T *>::test(L, idx); }
-  static auto check(core::State *L, int idx) -> void { Userdata<T>::check(L, idx); }
+  static auto test(core::State *L, int idx) noexcept -> bool { return Userdata<T>::shared_owner(L, idx) != nullptr; }
+  static auto check(core::State *L, int idx) -> void {
+    Userdata<T>::check(L, idx);
+    if (!Userdata<T>::shared_owner(L, idx)) {
+      core::aux::argerror(L, idx, core::pushfstring(L, "%s is not held by shared_ptr", name));
+    }
+  }
 
-  // Only a box that actually holds a shared_ptr can hand its count out. An
-  // owned or borrowed object has no count to share, and aliasing one into a
-  // fresh shared_ptr would invent an owner that does not exist.
-  //
-  // The exact type is required too: a Derived box holds a shared_ptr<Derived>,
-  // and reading those bytes as a shared_ptr<Base> would be a lie about the
-  // layout even where the pointers happen to coincide.
+  // Only an object something shares can hand a count out. An owned or borrowed
+  // one has none, and aliasing it into a fresh shared_ptr would invent an owner
+  // that does not exist. A derived object is fine: the result shares its count
+  // and points at its T.
   static auto get(core::State *L, int idx) -> std::shared_ptr<T> {
-    void *exact = core::aux::testudata(L, idx, Metatable<T>::k_name);
-    if (!exact) return {};
-    auto *b = static_cast<Box<T> *>(exact);
-    if (b->mode != Ownership::shared) return {};
-    return *Userdata<T>::template payload_of<std::shared_ptr<T>>(b);
+    const std::shared_ptr<void> *owner = Userdata<T>::shared_owner(L, idx);
+    if (!owner) return {};
+    return std::shared_ptr<T>(*owner, Userdata<T>::try_get(L, idx));
   }
 
   static auto push(core::State *L, const std::shared_ptr<T> &v) -> int {

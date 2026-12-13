@@ -31,12 +31,13 @@ class Coroutine {
  public:
   // Runs the function held in a global of the given name.
   Coroutine(Interpreter &host, const char *global_name) : host_(host.raw()) {
+    detail::Unmetered host_work(host_);
     core::getglobal(host_, global_name);
     if (!core::isfunction(host_, -1)) {
       core::pop(host_, 1);
       throw Error(std::string("luakit: global '") + global_name + "' is not a function");
     }
-    adopt_top();
+    adopt_top(host_);
   }
 
   // Runs the function at a stack index of an existing state. The value is
@@ -89,12 +90,19 @@ class Coroutine {
                   "the value off raw() yourself.");
 
     if (done()) return stop<R>();
+    if (!anchor_.state_open()) throw Error("luakit: resume on a Coroutine whose interpreter has been closed");
 
-    (Stack<detail::stack_key_t<Args>>::push(co_, std::forward<Args>(args)), ...);
+    {
+      detail::Unmetered host_work(co_);
+      (Stack<detail::stack_key_t<Args>>::push(co_, std::forward<Args>(args)), ...);
+    }
 
     int nresults = 0;
-    detail::arm_budget(co_);
-    const int st = core::resume(co_, host_, static_cast<int>(sizeof...(Args)), &nresults);
+    int st = core::OK;
+    {
+      detail::Sandboxed limits(co_);
+      st = core::resume(co_, host_, static_cast<int>(sizeof...(Args)), &nresults);
+    }
 
     if (st != core::OK && st != core::YIELD) {
       finished_ = true;
@@ -142,24 +150,26 @@ class Coroutine {
   auto done() const noexcept -> bool { return finished_ || co_ == nullptr; }
 
   // Escape hatch, for multiple yielded values and anything else not covered.
-  auto raw() const noexcept -> core::State * { return co_; }
+  // Null once the interpreter is closed.
+  auto raw() const noexcept -> core::State * { return anchor_.state_open() ? co_ : nullptr; }
 
  private:
-  Coroutine(core::State *L, int idx) : host_(L) {
+  Coroutine(core::State *L, int idx) : host_(detail::main_thread(L)) {
+    detail::Unmetered host_work(L);
     core::pushvalue(L, idx);
     if (!core::isfunction(L, -1)) {
       core::pop(L, 1);
       throw Error("luakit: value is not a function");
     }
-    adopt_top();
+    adopt_top(L);
   }
 
-  // Takes the function on top of the host stack, creates the thread, anchors
-  // it, and moves the function onto the thread's own stack ready to run.
-  auto adopt_top() -> void {
-    co_ = core::newthread(host_);  // [fn, thread]
-    anchor_ = Ref::pop(host_);     // pops the thread, anchors it
-    core::xmove(host_, co_, 1);    // fn moves to the thread
+  // Takes the function on top of L's stack, creates the thread, anchors it,
+  // and moves the function onto the thread's own stack ready to run.
+  auto adopt_top(core::State *L) -> void {
+    co_ = core::newthread(L);  // [fn, thread]
+    anchor_ = Ref::pop(L);     // pops the thread, anchors it
+    core::xmove(L, co_, 1);    // fn moves to the thread
   }
 
   auto take_message() -> std::string {
@@ -175,7 +185,10 @@ class Coroutine {
   // left to close.
   auto release() noexcept -> void {
     if (!anchor_) return;
-    if (co_ && anchor_.state_open()) core::closethread(co_, host_);
+    if (co_ && anchor_.state_open()) {
+      detail::Sandboxed limits(co_);  // closing runs the script's __close
+      core::closethread(co_, host_);
+    }
     anchor_.reset();
     host_ = nullptr;
     co_ = nullptr;
@@ -189,7 +202,7 @@ class Coroutine {
       return std::nullopt;
   }
 
-  core::State *host_ = nullptr;  // must outlive this object: unref touches it
+  core::State *host_ = nullptr;  // the main thread
   core::State *co_ = nullptr;
   Ref anchor_;
   bool finished_ = false;

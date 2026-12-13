@@ -83,7 +83,7 @@ class Ref {
     return core::rawgeti(L, core::REGISTRYINDEX, key_);
   }
 
-  // The state the value is anchored in.
+  // The main thread of the state the value is anchored in.
   auto state() const noexcept -> core::State * { return L_; }
 
   // Whether the interpreter this was anchored in is still open. False once it
@@ -103,7 +103,15 @@ class Ref {
   // Order matters: handle_ is read out of the registry before aux::ref pops
   // the value being anchored. handle_of leaves the stack as it found it, so
   // the value is still on top when ref runs.
-  explicit Ref(core::State *L) : L_(L), handle_(detail::handle_of(L)), key_(core::aux::ref(L, core::REGISTRYINDEX)) {}
+  //
+  // L_ is the main thread, not L: a coroutine that created this Ref may be
+  // collected long before the Ref is done with its state.
+  explicit Ref(core::State *L) : L_(detail::main_thread(L)), handle_(detail::handle_of(L)), key_(anchor(L)) {}
+
+  static auto anchor(core::State *L) -> int {
+    detail::Unmetered host_work(L);
+    return core::aux::ref(L, core::REGISTRYINDEX);
+  }
 
   // luaL_unref already ignores NOREF and REFNIL, so what is guarded here is
   // the null state of a moved-from Ref, and the closed interpreter: once the

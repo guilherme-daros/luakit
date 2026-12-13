@@ -55,6 +55,82 @@ inline auto print_impl(core::State *L) -> int {
   return 0;
 }
 
+// The wrappers below stand in for base-library functions a limited script
+// could use to get around its limits. Each keeps the real one as upvalue 1.
+
+// Calls upvalue 1 with whatever is on the stack and returns what it returns.
+inline auto forward_results(core::State *L, int, core::KContext) -> int {
+  return core::gettop(L);
+}
+inline auto forward_call(core::State *L) -> int {
+  core::pushvalue(L, core::upvalueindex(1));
+  core::insert(L, 1);
+  core::callk(L, core::gettop(L) - 1, core::MULTRET, 0, &forward_results);
+  return forward_results(L, core::OK, 0);
+}
+
+// Finalizers run with hooks disabled, so no instruction budget can stop one.
+inline auto limited_setmetatable(core::State *L) -> int {
+  if (core::type(L, 2) == core::TTABLE) {
+    core::pushliteral(L, "__gc");
+    if (core::rawget(L, 2) != core::TNIL) {
+      return core::aux::error(L, "luakit: __gc metamethods are not allowed under an instruction limit");
+    }
+    core::pop(L, 1);
+  }
+  return forward_call(L);
+}
+
+// An xpcall message handler runs inside the hook that raised, where hooks are
+// disabled. Once the budget is spent the script's own handler is not run.
+inline auto budget_handler(core::State *L) -> int {
+  const StateHandle *h = handle_ptr(L);
+  if (h && h->left == 0) return 1;  // the error, unchanged
+  core::pushvalue(L, core::upvalueindex(1));
+  core::insert(L, 1);
+  core::call(L, core::gettop(L) - 1, 1);
+  return 1;
+}
+inline auto limited_xpcall(core::State *L) -> int {
+  if (core::type(L, 2) == core::TFUNCTION) {
+    core::pushvalue(L, 2);
+    core::pushcclosure(L, &budget_handler, 1);
+    core::replace(L, 2);
+  }
+  return forward_call(L);
+}
+
+// Forces the mode to "t": Lua does not verify bytecode, and a crafted chunk can
+// corrupt the interpreter. Upvalue 2, if present, is the default environment.
+inline auto text_load(core::State *L) -> int {
+  if (core::gettop(L) < 3) core::settop(L, 3);
+  core::pushliteral(L, "t");
+  core::replace(L, 3);
+  if (core::gettop(L) < 4 && !core::isnone(L, core::upvalueindex(2))) core::pushvalue(L, core::upvalueindex(2));
+  return forward_call(L);
+}
+
+// getmetatable for a restricted environment. The string metatable is shared by
+// the whole interpreter and leads to the real string library.
+inline auto env_getmetatable(core::State *L) -> int {
+  if (core::type(L, 1) == core::TSTRING) {
+    core::pushnil(L);
+    return 1;
+  }
+  return forward_call(L);
+}
+
+// Replaces table[name], a function, with f closed over it.
+inline auto wrap_field(core::State *L, int table, const char *name, core::CFunction f) -> void {
+  const int t = core::absindex(L, table);
+  if (core::getfield(L, t, name) != core::TFUNCTION) {
+    core::pop(L, 1);
+    return;
+  }
+  core::pushcclosure(L, f, 1);
+  core::setfield(L, t, name);
+}
+
 }  // namespace detail
 
 // The standard libraries, for opening one at a time with Interpreter::openlib
@@ -178,7 +254,9 @@ class Interpreter {
   auto memory_used() const noexcept -> std::size_t { return handle_ ? handle_->used : 0; }
 
   auto openlibs() -> Interpreter & {
+    const bool fresh = !loaded(core::GNAME);
     core::aux::openlibs(L_);
+    if (fresh) harden_base();
     return *this;
   }
 
@@ -186,6 +264,7 @@ class Interpreter {
   // that one: registered in package.loaded and as a global under its usual
   // name (e.g. Lib::string gives you both package.loaded.string and _G.string).
   auto openlib(Lib lib) -> Interpreter & {
+    const bool fresh_base = lib == Lib::base && !loaded(core::GNAME);
     switch (lib) {
       case Lib::base:
         core::aux::requiref(L_, core::GNAME, core::lib::base, 1);
@@ -219,6 +298,7 @@ class Interpreter {
         break;
     }
     core::pop(L_, 1);  // requiref leaves the module table on the stack
+    if (fresh_base) harden_base();
     return *this;
   }
 
@@ -244,10 +324,10 @@ class Interpreter {
   // Accepts precompiled bytecode or source; luaL_loadbuffer sniffs the
   // "\x1bLua" signature. The chunk name is only a label for tracebacks.
   auto script_bytecode(const void *data, std::size_t len, const char *chunkname) -> void {
-    finish<void>(core::aux::loadbuffer(L_, static_cast<const char *>(data), len, chunkname));
+    finish<void>(load_buffer(static_cast<const char *>(data), len, chunkname));
   }
 
-  auto script_file(const char *path) -> void { finish<void>(core::aux::loadfile(L_, path)); }
+  auto script_file(const char *path) -> void { finish<void>(load_path(path)); }
 
   // Runs a chunk and reads back what it returns.
   //
@@ -259,12 +339,12 @@ class Interpreter {
   // whose last line is `return { ... }` is the other one.
   template <typename R = void>
   auto eval(std::string_view code, const char *chunkname = "=eval") -> R {
-    return finish<R>(core::aux::loadbuffer(L_, code.data(), code.size(), chunkname));
+    return finish<R>(load_buffer(code.data(), code.size(), chunkname));
   }
 
   template <typename R = void>
   auto eval_file(const char *path) -> R {
-    return finish<R>(core::aux::loadfile(L_, path));
+    return finish<R>(load_path(path));
   }
 
   // Runs a Script from luakit_embed_dir's generated table, whichever of
@@ -272,9 +352,9 @@ class Interpreter {
   template <typename R = void>
   auto load(const Script &s) -> R {
     if (s.data) {
-      return finish<R>(core::aux::loadbuffer(L_, reinterpret_cast<const char *>(s.data), s.len, s.chunkname));
+      return finish<R>(load_buffer(reinterpret_cast<const char *>(s.data), s.len, s.chunkname));
     }
-    return finish<R>(core::aux::loadfile(L_, s.path));
+    return finish<R>(load_path(s.path));
   }
 
   // ------------------------------------------------------------ sandboxing
@@ -287,8 +367,14 @@ class Interpreter {
   //   lua.script_in(env, untrusted_source, "=mods/thing.lua");
   //
   // Names are taken from _G as they stand, so "string" brings that library
-  // whole. For anything finer, build the table with Table::set instead -- this
-  // returns an ordinary Table and the host is free to keep editing it.
+  // whole -- as a copy, so a chunk that replaces a function in it changes only
+  // its own. "load" compiles text only, into this environment, and
+  // "getmetatable" hides the shared string metatable. "require", "package",
+  // "dofile", "loadfile", "debug" and "io" reach outside any environment and do
+  // not belong in an allow list for untrusted code.
+  //
+  // For anything finer, build the table with Table::set instead -- this returns
+  // an ordinary Table and the host is free to keep editing it.
   //
   // A name that is not in _G is skipped rather than refused: asking for a
   // library the host never opened should narrow the sandbox, not fail.
@@ -297,8 +383,24 @@ class Interpreter {
     Table g = globals();
 
     for (const char *name : allow) {
-      if (g.has(name)) env.set(name, g.get<Ref>(name));
+      if (!g.has(name)) continue;
+      if (is_library(name) && g.get_or<Table>(name, Table{}).valid()) {
+        env.set(name, shallow_copy(g.get<Table>(name)));
+      } else {
+        env.set(name, g.get<Ref>(name));
+      }
     }
+
+    env.push(L_);
+    if (core::getfield(L_, -1, "load") == core::TFUNCTION) {
+      core::pushvalue(L_, -2);
+      core::pushcclosure(L_, &detail::text_load, 2);
+      core::setfield(L_, -2, "load");
+    } else {
+      core::pop(L_, 1);
+    }
+    detail::wrap_field(L_, -1, "getmetatable", &detail::env_getmetatable);
+    core::pop(L_, 1);
 
     // Scripts expect _G to exist and to be their own environment. Pointing it
     // at the sandbox keeps that true; leaving it out of the table entirely
@@ -310,9 +412,15 @@ class Interpreter {
   }
 
   // Runs a chunk with env as its globals. _ENV is upvalue 1 of every main
-  // chunk, which is the whole mechanism.
+  // chunk, which is the whole mechanism. Source only: bytecode is refused,
+  // since a sandbox is no defence against a crafted one.
   auto script_in(const Table &env, std::string_view code, const char *chunkname = "=chunk") -> void {
-    fail_if(core::aux::loadbuffer(L_, code.data(), code.size(), chunkname), "cannot load");
+    int loaded_status = core::OK;
+    {
+      detail::Sandboxed limits(L_);
+      loaded_status = core::aux::loadbufferx(L_, code.data(), code.size(), chunkname, "t");
+    }
+    fail_if(loaded_status, "cannot load");
 
     env.push(L_);
     if (!core::setupvalue(L_, -2, 1)) {  // pops the table on success
@@ -322,7 +430,6 @@ class Interpreter {
 
     const int base = core::gettop(L_) - 1;
     detail::StackRestore restore(L_, base);
-    detail::arm_budget(L_);
     if (detail::call_traced(L_, 0, 0) != core::OK) throw detail::traced_error(L_, "error running");
   }
 
@@ -391,7 +498,6 @@ class Interpreter {
       throw Error("luakit: reload needs the standard libraries; call openlibs first");
     }
     core::pushstring(L_, module);
-    detail::arm_budget(L_);
     if (detail::call_traced(L_, 1, 0) != core::OK) throw detail::traced_error(L_, "error reloading");
     return *this;
   }
@@ -427,6 +533,49 @@ class Interpreter {
   }
 
  private:
+  // Compiling a chunk counts against the memory cap like running one does.
+  auto load_buffer(const char *data, std::size_t len, const char *chunkname) -> int {
+    detail::Sandboxed limits(L_);
+    return core::aux::loadbuffer(L_, data, len, chunkname);
+  }
+  auto load_path(const char *path) -> int {
+    detail::Sandboxed limits(L_);
+    return core::aux::loadfile(L_, path);
+  }
+
+  // Closes the ways around Limits that the base library offers.
+  auto harden_base() -> void {
+    if (!handle_ || (handle_->instructions == 0 && handle_->memory == 0)) return;
+    core::pushglobaltable(L_);
+    detail::wrap_field(L_, -1, "load", &detail::text_load);
+    if (handle_->instructions != 0) {
+      detail::wrap_field(L_, -1, "setmetatable", &detail::limited_setmetatable);
+      detail::wrap_field(L_, -1, "xpcall", &detail::limited_xpcall);
+    }
+    core::pop(L_, 1);
+  }
+
+  static auto is_library(std::string_view name) -> bool {
+    for (std::string_view lib : {"coroutine", "table", "io", "os", "string", "math", "utf8", "debug", "package"}) {
+      if (name == lib) return true;
+    }
+    return false;
+  }
+
+  auto shallow_copy(const Table &source) -> Table {
+    Table copy = Table::create(L_);
+    source.push(L_);
+    copy.push(L_);
+    core::pushnil(L_);
+    while (core::next(L_, -3)) {  // [src, dst, k, v]
+      core::pushvalue(L_, -2);
+      core::insert(L_, -2);  // [src, dst, k, k, v]
+      core::rawset(L_, -4);
+    }
+    core::pop(L_, 2);
+    return copy;
+  }
+
   // Loads then calls, converting either failure into an Error and reading back
   // however many results R asks for. The call is traced: a script author whose
   // plugin fails ten frames deep gets the frames rather than just the
@@ -443,7 +592,6 @@ class Interpreter {
     const int base = core::gettop(L_) - 1;  // below the chunk just loaded
     detail::StackRestore restore(L_, base);
 
-    detail::arm_budget(L_);
     if (detail::call_traced(L_, 0, detail::result_count<R>) != core::OK) {
       throw detail::traced_error(L_, "error running");
     }

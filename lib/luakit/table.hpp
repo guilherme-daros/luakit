@@ -49,6 +49,7 @@ class Table {
   // A new empty table. The hints size it up front and are a pure optimisation:
   // narr array slots, nrec hash slots.
   static auto create(core::State *L, int narr = 0, int nrec = 0) -> Table {
+    detail::Unmetered host_work(L);
     core::createtable(L, narr, nrec);
     return Table(Ref::pop(L));
   }
@@ -79,6 +80,7 @@ class Table {
                   "Use std::string.");
 
     core::State *L = begin();
+    detail::Unmetered host_work(L);
     detail::StackRestore restore(L, core::gettop(L) - 1);
 
     push_field(L, std::forward<K>(key));  // [t, k, v]
@@ -98,6 +100,7 @@ class Table {
     static_assert(!Stack<V>::borrows, "luakit: Table::get_or cannot return a borrowed type. Use std::string.");
 
     core::State *L = begin();
+    detail::Unmetered host_work(L);
     detail::StackRestore restore(L, core::gettop(L) - 1);
 
     push_field(L, std::forward<K>(key));
@@ -110,6 +113,7 @@ class Table {
   template <typename K>
   auto has(K &&key) const -> bool {
     core::State *L = begin();
+    detail::Unmetered host_work(L);
     detail::StackRestore restore(L, core::gettop(L) - 1);
 
     push_field(L, std::forward<K>(key));
@@ -120,6 +124,7 @@ class Table {
   template <typename K, typename V>
   auto set(K &&key, V &&value) -> Table & {
     core::State *L = begin();
+    detail::Unmetered host_work(L);
     detail::StackRestore restore(L, core::gettop(L) - 1);
 
     luakit::push(L, std::forward<K>(key));
@@ -132,6 +137,7 @@ class Table {
   template <typename K>
   auto erase(K &&key) -> Table & {
     core::State *L = begin();
+    detail::Unmetered host_work(L);
     detail::StackRestore restore(L, core::gettop(L) - 1);
 
     luakit::push(L, std::forward<K>(key));
@@ -143,6 +149,7 @@ class Table {
   // The sequence length, as the # operator would report it.
   auto length() const -> std::size_t {
     core::State *L = begin();
+    detail::Unmetered host_work(L);
     detail::StackRestore restore(L, core::gettop(L) - 1);
     return core::rawlen(L, -1);
   }
@@ -150,6 +157,7 @@ class Table {
   // The number of entries, counting the hash part that # ignores. Linear.
   auto count() const -> std::size_t {
     core::State *L = begin();
+    detail::Unmetered host_work(L);
     detail::StackRestore restore(L, core::gettop(L) - 1);
 
     std::size_t n = 0;
@@ -173,6 +181,7 @@ class Table {
   template <typename K, typename V, typename F>
   auto for_each(F &&fn) const -> void {
     core::State *L = begin();
+    detail::Unmetered host_work(L);
     detail::StackRestore restore(L, core::gettop(L) - 1);
     if (!core::checkstack(L, 4)) throw Error("luakit: cannot grow the Lua stack");
 
@@ -193,6 +202,7 @@ class Table {
   // Every key of the given type, in Lua's own iteration order.
   template <typename K>
   auto keys() const -> std::vector<K> {
+    static_assert(!Stack<K>::borrows, "luakit: Table::keys cannot return a borrowed type. Use std::string.");
     std::vector<K> out;
     for_each<K, Ref>([&](K k, const Ref &) { out.push_back(std::move(k)); });
     return out;

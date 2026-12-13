@@ -103,6 +103,9 @@ struct BoxHeader {
   Ownership mode;
   bool live;
   void *ptr;
+  const void *cache;                     // registry key of the identity cache ptr is recorded in
+  void *payload;                         // the unique_ptr, or the std::shared_ptr<void>, if any
+  void (*drop)(void *payload) noexcept;  // destroys a payload held in this box
 };
 
 // Adds no members, which keeps Box<T> standard-layout and its header at offset
@@ -174,6 +177,62 @@ auto type_key() noexcept -> const void * {
   return &key;
 }
 
+// Registry keys for T's identity cache, and for the handles of classes derived
+// from T that can be read as a T.
+template <typename T>
+auto cache_key() noexcept -> const void * {
+  static const char key = 0;
+  return &key;
+}
+template <typename T>
+auto views_key() noexcept -> const void * {
+  static const char key = 0;
+  return &key;
+}
+
+// Makes the table on top of the stack weak in its keys or values.
+inline auto make_weak(core::State *L, const char *mode) -> void {
+  core::createtable(L, 0, 1);
+  core::pushstring(L, mode);
+  core::setfield(L, -2, "__mode");
+  core::setmetatable(L, -2);
+}
+
+// Pushes the registry table under `key`, creating it weak-valued on first use.
+inline auto push_weak_registry(core::State *L, const void *key) -> void {
+  if (core::rawgetp(L, core::REGISTRYINDEX, key) == core::TTABLE) return;
+  core::pop(L, 1);  // the nil
+
+  core::createtable(L, 0, 8);
+  make_weak(L, "v");
+  core::pushvalue(L, -1);
+  core::rawsetp(L, core::REGISTRYINDEX, key);
+}
+
+// Runs fn with each userdata for `addr` on top of the stack: the one recorded
+// under exactly that type, then those of derived classes. fn must leave the
+// stack as it found it.
+template <typename F>
+auto visit_handles(core::State *L, const void *cache, const void *views, const void *addr, F &fn) -> void {
+  if (core::rawgetp(L, core::REGISTRYINDEX, cache) == core::TTABLE) {
+    if (core::rawgetp(L, -1, addr) == core::TUSERDATA) fn(L);
+    core::pop(L, 1);
+  }
+  core::pop(L, 1);
+
+  if (core::rawgetp(L, core::REGISTRYINDEX, views) == core::TTABLE) {
+    if (core::rawgetp(L, -1, addr) == core::TTABLE) {  // [views, set]
+      core::pushnil(L);
+      while (core::next(L, -2)) {  // [views, set, ud, true]
+        core::pop(L, 1);
+        fn(L);
+      }
+    }
+    core::pop(L, 1);
+  }
+  core::pop(L, 1);
+}
+
 // Private fields kept in every class metatable, addressed by light userdata so
 // that nothing a script writes can collide with them. Shared across all types,
 // unlike type_key, because they name a slot rather than a type.
@@ -207,7 +266,8 @@ inline auto metamethods_key() noexcept -> const void * {
 // do its job. (__name cannot reach here at all -- luaL_newmetatable sets it to
 // the type name, and a Reg array can only hold functions.)
 inline auto reserved_metamethod(const char *name) noexcept -> bool {
-  return std::strcmp(name, "__gc") == 0 || std::strcmp(name, "__index") == 0 || std::strcmp(name, "__newindex") == 0;
+  return std::strcmp(name, "__gc") == 0 || std::strcmp(name, "__index") == 0 || std::strcmp(name, "__newindex") == 0 ||
+         std::strcmp(name, "__metatable") == 0;
 }
 
 // Adjusts a pointer from Derived to Base. The compiler does the work, so a
@@ -237,20 +297,21 @@ auto upcast(void *p) noexcept -> void * {
 // A derived type nobody registered simply misses, and the static type is
 // used.
 
-// Pushes `most_derived` -- a void * from dynamic_cast, so the address of the
-// complete object -- as D.
-//
-// `want` is the type key of the static type being pushed. D has to be able to
-// reach it, or a parameter declared as that static type could not read the
-// value back; when it cannot, this answers false and the caller falls back to
-// pushing as the static type. That is what keeps a derived class which never
-// declared its bases from making its base's own API unusable.
-using Pusher = bool (*)(core::State *L, void *most_derived, const void *want);
+// What a base-typed push needs from the class an object really is. `obj` is a
+// void * from dynamic_cast, so the address of the complete object.
+struct ClassOps {
+  // Whether a parameter declared as the static type could read a handle of
+  // this class back. When it could not, the static type is used instead, which
+  // keeps a derived class that never declared its bases from making its base's
+  // own API unusable.
+  bool (*reaches)(const void *want) noexcept;
+  void (*push_ref)(core::State *L, void *obj);
+  bool (*push_remembered)(core::State *L, void *obj);
+  BoxHeader *(*new_box)(core::State *L, Ownership mode, std::size_t size);
+  void (*remember)(core::State *L, void *obj);
+};
 
-template <typename D>
-auto push_most_derived(core::State *L, void *most_derived, const void *want) -> bool;
-
-// The registry slot holding the typeid-name -> Pusher table.
+// The registry slot holding the typeid-name -> ClassOps table.
 inline auto pushers_key() noexcept -> const void * {
   static const char key = 0;
   return &key;
@@ -358,11 +419,12 @@ struct Userdata {
       core::pushnil(L);
       return;
     }
-#if LUAKIT_HAS_RTTI
-    if constexpr (std::is_polymorphic_v<T>) {
-      if (push_as_most_derived(L, p)) return;
+    void *obj = p;
+    const detail::ClassOps *cls = resolve(L, p, obj);
+    if (cls != ops()) {
+      cls->push_ref(L, obj);
+      return;
     }
-#endif
     if (push_remembered(L, p)) return;
 
     box_type *b = new_box(L, Ownership::borrowed, sizeof(box_type));
@@ -374,31 +436,51 @@ struct Userdata {
   // Hands Lua an object the host is giving up for good. The collector destroys
   // it through the unique_ptr, so the host must not keep the raw address.
   //
-  // This is the one push that cannot be reconciled with an existing userdata:
-  // if the object was already lent out as borrowed, there is a box saying
-  // nobody owns it and a fresh unique_ptr saying Lua does, and honouring
-  // either one corrupts the other. That is a host bug, so it says so.
+  // This is the one push that cannot be reconciled with an existing userdata,
+  // so handing over an object Lua already has a handle to throws. That is a
+  // host bug, and the refusal stays memory safe: borrowed handles are severed
+  // before the unique_ptr goes on to destroy the object. If some handle already
+  // owns it, the pointer is released instead, leaving that handle the owner.
   static auto push_unique(core::State *L, std::unique_ptr<T> &&p) -> void {
     if (!p) {
       core::pushnil(L);
       return;
     }
-    if (already_known(L, p.get())) {
+
+    bool known = false;
+    bool owned = false;
+    for_each_handle(L, p.get(), [&](core::State *S) {
+      const auto *b = static_cast<BoxHeader *>(core::touserdata(S, -1));
+      if (!b->live) return;
+      known = true;
+      if (b->mode != Ownership::borrowed) owned = true;
+    });
+    if (known) {
+      if (owned) {
+        static_cast<void>(p.release());
+      } else {
+        invalidate(L, p.get());
+      }
       throw std::runtime_error(std::string("luakit: ") + Metatable<T>::k_name +
                                " was handed over by unique_ptr while Lua already held a handle to it");
     }
 
-    // The unique_ptr is released only once the box exists and cannot raise
-    // again, so a failed allocation leaves the caller still owning the object.
-    box_type *b = new_box(L, Ownership::unique, payload_offset<unique_type> + sizeof(unique_type));
-    T *raw = p.get();
-    new (payload_of<unique_type>(b)) unique_type(std::move(p));
-    b->ptr = raw;
+    void *obj = p.get();
+    const detail::ClassOps *cls = resolve(L, p.get(), obj);
+
+    // The unique_ptr is released only once the box exists, so a failed
+    // allocation leaves the caller still owning the object.
+    BoxHeader *b = cls->new_box(L, Ownership::unique, payload_offset<unique_type> + sizeof(unique_type));
+    b->payload = payload_of<unique_type>(static_cast<box_type *>(b));
+    new (b->payload) unique_type(std::move(p));
+    b->drop = &destroy_payload<unique_type>;
+    b->ptr = obj;
     b->live = true;
-    remember(L, raw);
+    cls->remember(L, obj);
   }
 
-  // Shares ownership, so neither side has to outlive the other.
+  // Shares ownership, so neither side has to outlive the other. An object Lua
+  // was only lent so far starts sharing it here, keeping the same userdata.
   //
   // Taken by const reference and copied only after the allocation: a by-value
   // parameter would already hold a count by the time newuserdatauv ran, and
@@ -408,13 +490,30 @@ struct Userdata {
       core::pushnil(L);
       return;
     }
-    if (push_remembered(L, sp.get())) return;
 
-    box_type *b = new_box(L, Ownership::shared, payload_offset<shared_type> + sizeof(shared_type));
-    new (payload_of<shared_type>(b)) shared_type(sp);
-    b->ptr = sp.get();
+    void *obj = sp.get();
+    const detail::ClassOps *cls = resolve(L, sp.get(), obj);
+    if (cls->push_remembered(L, obj)) {
+      adopt_shared(L, sp);
+      return;
+    }
+
+    using owner_type = std::shared_ptr<void>;
+    BoxHeader *b = cls->new_box(L, Ownership::shared, payload_offset<owner_type> + sizeof(owner_type));
+    b->payload = payload_of<owner_type>(static_cast<box_type *>(b));
+    new (b->payload) owner_type(sp);
+    b->drop = &destroy_payload<owner_type>;
+    b->ptr = obj;
     b->live = true;
-    remember(L, b->obj());
+    cls->remember(L, obj);
+  }
+
+  // The owner behind the handle at idx, or null when it is not a T, or nothing
+  // shares it.
+  static auto shared_owner(core::State *L, int idx) noexcept -> const std::shared_ptr<void> * {
+    if (!try_get(L, idx)) return nullptr;
+    const auto *b = static_cast<BoxHeader *>(core::touserdata(L, idx));
+    return b->mode == Ownership::shared ? static_cast<const std::shared_ptr<void> *>(b->payload) : nullptr;
   }
 
   // The T at idx, or null if the value is not one. Never raises, which is what
@@ -471,6 +570,9 @@ struct Userdata {
   // "used after finalization" rather than reading freed memory, and the cache
   // entry goes, so the address can be reused without inheriting the old box.
   //
+  // Every handle through which the object can be reached is severed, whether
+  // it was pushed as a T, as one of T's bases, or as a class derived from T.
+  //
   // Only borrowed boxes are severed. An owned box holds the object inside
   // itself, and marking it dead would skip the destructor; a shared box has a
   // count that keeps the object alive regardless. Called on either, this is a
@@ -480,26 +582,26 @@ struct Userdata {
   // would silently vanish.
   static auto invalidate(core::State *L, T *p) -> void {
     if (!p) return;
-    push_cache(L);  // [cache]
+    for_each_handle(L, p, [](core::State *S) {  // [ud]
+      auto *b = static_cast<BoxHeader *>(core::touserdata(S, -1));
+      if (!b->live || b->mode != Ownership::borrowed) return;
 
-    bool severed = false;
-    if (core::rawgetp(L, -1, p) == core::TUSERDATA) {  // [cache, ud]
-      auto *b = static_cast<box_type *>(core::touserdata(L, -1));
-      if (b->mode == Ownership::borrowed) {
-        b->live = false;
-        b->ptr = nullptr;
-        severed = true;
+      // The entry goes with the box, so the address can be reused without
+      // inheriting the old one.
+      if (core::rawgetp(S, core::REGISTRYINDEX, b->cache) == core::TTABLE) {  // [ud, cache]
+        core::rawgetp(S, -1, b->ptr);
+        const bool same = core::rawequal(S, -1, -3) != 0;
+        core::pop(S, 1);
+        if (same) {
+          core::pushnil(S);
+          core::rawsetp(S, -2, b->ptr);
+        }
       }
-    }
-    core::pop(L, 1);  // [cache]
+      core::pop(S, 1);
 
-    // The entry goes only once the box behind it is dead, so the address can
-    // be reused without inheriting the old box.
-    if (severed) {
-      core::pushnil(L);
-      core::rawsetp(L, -2, p);
-    }
-    core::pop(L, 1);
+      b->live = false;
+      b->ptr = nullptr;
+    });
   }
 
   // Whether T can stand in for the type `want` names -- itself, or any of its
@@ -516,19 +618,8 @@ struct Userdata {
     if (!b->live) return 0;
     b->live = false;
 
-    switch (b->mode) {
-      case Ownership::owned:
-        b->obj()->~T();
-        break;
-      case Ownership::shared:
-        std::destroy_at(payload_of<shared_type>(b));
-        break;
-      case Ownership::unique:
-        std::destroy_at(payload_of<unique_type>(b));  // deletes the object
-        break;
-      case Ownership::borrowed:
-        break;  // the host's object, and none of our business
-    }
+    if (b->mode == Ownership::owned) b->obj()->~T();
+    if (b->drop) b->drop(b->payload);  // a unique_ptr deletes the object here
 
     b->ptr = nullptr;
     return 0;
@@ -581,7 +672,7 @@ struct Userdata {
     record_casts(L, mt);
 #if LUAKIT_HAS_RTTI
     if constexpr (std::is_polymorphic_v<T>) {
-      record_pusher(L);
+      record_class(L);
     }
 #endif
 
@@ -602,6 +693,11 @@ struct Userdata {
 
     core::pushcfunction(L, gc);
     core::setfield(L, mt, "__gc");
+
+    // Scripts see the class name rather than the metatable. Handing them the
+    // real one would let them call __gc and the index closures on anything.
+    core::pushstring(L, Metatable<T>::k_name);
+    core::setfield(L, mt, "__metatable");
 
     core::pushvalue(L, own.methods);
     core::pushvalue(L, own.getters);
@@ -735,42 +831,101 @@ struct Userdata {
     return ((want == detail::type_key<Bs>()) || ...);
   }
 
+  // What another instantiation needs to push an object as a T.
+  static auto ops() noexcept -> const detail::ClassOps * {
+    static constexpr detail::ClassOps k_ops{
+        [](const void *want) noexcept { return reaches(want); },
+        [](core::State *L, void *obj) { push_ref(L, static_cast<T *>(obj)); },
+        [](core::State *L, void *obj) { return push_remembered(L, static_cast<T *>(obj)); },
+        [](core::State *L, Ownership mode, std::size_t size) -> BoxHeader * { return new_box(L, mode, size); },
+        [](core::State *L, void *obj) { remember(L, static_cast<T *>(obj)); },
+    };
+    return &k_ops;
+  }
+
 #if LUAKIT_HAS_RTTI
   // Announces T as something a base-typed push can be resolved to.
-  static auto record_pusher(core::State *L) -> void {
+  static auto record_class(core::State *L) -> void {
     detail::push_pushers(L);  // [pushers]
     core::pushstring(L, typeid(T).name());
-    core::pushlightuserdata(L, reinterpret_cast<void *>(&detail::push_most_derived<T>));
+    core::pushlightuserdata(L, const_cast<detail::ClassOps *>(ops()));
     core::rawset(L, -3);
     core::pop(L, 1);
   }
+#endif
 
-  // Pushes p as its most derived registered type, or answers false and leaves
-  // the stack alone so the caller can push it as T.
+  // The class p should be pushed as: the most derived registered one, with
+  // obj moved to the start of that object, or else T with obj left alone.
   //
   // The common case -- the object really is a T -- costs one typeid comparison
   // and no Lua work at all.
-  static auto push_as_most_derived(core::State *L, T *p) -> bool {
-    const std::type_info &actual = typeid(*p);
-    if (actual == typeid(T)) return false;
+  static auto resolve([[maybe_unused]] core::State *L, [[maybe_unused]] T *p, [[maybe_unused]] void *&obj)
+      -> const detail::ClassOps * {
+#if LUAKIT_HAS_RTTI
+    if constexpr (std::is_polymorphic_v<T>) {
+      const std::type_info &actual = typeid(*p);
+      if (actual != typeid(T)) {
+        detail::push_pushers(L);  // [pushers]
+        core::pushstring(L, actual.name());
+        const bool found = core::rawget(L, -2) == core::TLIGHTUSERDATA;  // [pushers, entry]
+        const auto *cls = found ? static_cast<const detail::ClassOps *>(core::touserdata(L, -1)) : nullptr;
+        core::pop(L, 2);
 
-    detail::push_pushers(L);  // [pushers]
-    core::pushstring(L, actual.name());
-    const bool found = core::rawget(L, -2) == core::TLIGHTUSERDATA;  // [pushers, entry]
-    auto *slot = found ? core::touserdata(L, -1) : nullptr;
-    core::pop(L, 2);
-
-    if (!slot) return false;
-    return reinterpret_cast<detail::Pusher>(slot)(L, dynamic_cast<void *>(p), detail::type_key<T>());
-  }
+        if (cls && cls->reaches(detail::type_key<T>())) {
+          obj = dynamic_cast<void *>(p);
+          return cls;
+        }
+      }
+    }
 #endif
+    return ops();
+  }
 
-  // Whether some userdata already stands for p, without pushing it.
-  static auto already_known(core::State *L, T *p) -> bool {
-    push_cache(L);
-    const bool present = core::rawgetp(L, -1, p) == core::TUSERDATA;
-    core::pop(L, 2);
-    return present;
+  // Runs fn with each userdata standing for p on top of the stack, whether it
+  // was pushed as a T, as one of T's bases, or as a class derived from T.
+  template <typename F>
+  static auto for_each_handle(core::State *L, T *p, F fn) -> void {
+    core::aux::checkstack(L, 8, "luakit: object handles");
+    detail::visit_handles(L, detail::cache_key<T>(), detail::views_key<T>(), p, fn);
+    using bases = typename detail::all_bases<T>::type;
+    visit_bases(L, p, fn, static_cast<bases *>(nullptr));
+  }
+
+  template <typename F, typename... Bs>
+  static auto visit_bases([[maybe_unused]] core::State *L, [[maybe_unused]] T *p, [[maybe_unused]] F &fn,
+                          Bases<Bs...> *) -> void {
+    (detail::visit_handles(L, detail::cache_key<Bs>(), detail::views_key<Bs>(), static_cast<Bs *>(p), fn), ...);
+  }
+
+  template <typename Payload>
+  static auto destroy_payload(void *payload) noexcept -> void {
+    std::destroy_at(static_cast<Payload *>(payload));
+  }
+
+  // Makes the borrowed box on top of the stack share ownership of its object.
+  // It has no room for a payload of its own, so the shared_ptr lives in a
+  // second userdata the box keeps alive.
+  static auto adopt_shared(core::State *L, const shared_type &sp) -> void {
+    auto *b = static_cast<BoxHeader *>(core::touserdata(L, -1));
+    if (b->mode != Ownership::borrowed) return;
+
+    using owner_type = std::shared_ptr<void>;
+    core::createtable(L, 0, 1);  // [ud, mt], built before anything holds a count
+    core::pushcfunction(L, [](core::State *S) -> int {
+      std::destroy_at(static_cast<owner_type *>(core::touserdata(S, 1)));
+      return 0;
+    });
+    core::setfield(L, -2, "__gc");
+
+    void *mem = core::newuserdatauv(L, sizeof(owner_type), 0);  // [ud, mt, holder]
+    new (mem) owner_type(sp);
+    core::pushvalue(L, -2);
+    core::setmetatable(L, -2);
+    core::setiuservalue(L, -3, 3);
+    core::pop(L, 1);
+
+    b->payload = mem;
+    b->mode = Ownership::shared;
   }
 
   // Looks for a recorded conversion from the value's own class to T.
@@ -866,12 +1021,16 @@ struct Userdata {
   // caller fills in once it has something real to point at -- until then the
   // box has to survive a collection, and live == false is what lets it.
   //
-  // One uservalue, which is where index_dispatch keeps per-instance state.
+  // Three uservalues: per-instance state for index_dispatch, the view sets
+  // remember() files the box in, and the holder adopt_shared() attaches.
   static auto new_box(core::State *L, Ownership mode, std::size_t size) -> box_type * {
-    auto *b = static_cast<box_type *>(core::newuserdatauv(L, size, 1));
+    auto *b = static_cast<box_type *>(core::newuserdatauv(L, size, 3));
     b->mode = mode;
     b->live = false;
     b->ptr = nullptr;
+    b->cache = detail::cache_key<T>();
+    b->payload = nullptr;
+    b->drop = nullptr;
     core::aux::setmetatable(L, Metatable<T>::k_name);
     return b;
   }
@@ -891,34 +1050,11 @@ struct Userdata {
   // and reallocates is therefore the one thing this cannot see through, which
   // is what invalidate() is for.
 
-  // A distinct address per T, used as this type's registry key. Nothing is
-  // ever read through it.
-  static auto cache_key() noexcept -> const void * {
-    static const char key = 0;
-    return &key;
-  }
-
-  // Pushes this type's cache, creating it on first use.
-  static auto push_cache(core::State *L) -> void {
-    if (core::rawgetp(L, core::REGISTRYINDEX, cache_key()) == core::TTABLE) return;
-    core::pop(L, 1);  // the nil
-
-    core::createtable(L, 0, 8);
-
-    core::createtable(L, 0, 1);
-    core::pushstring(L, "v");
-    core::setfield(L, -2, "__mode");
-    core::setmetatable(L, -2);
-
-    core::pushvalue(L, -1);
-    core::rawsetp(L, core::REGISTRYINDEX, cache_key());
-  }
-
   // Pushes the userdata already standing for p, if there is one.
   static auto push_remembered(core::State *L, T *p) -> bool {
-    push_cache(L);                                     // [cache]
-    if (core::rawgetp(L, -1, p) == core::TUSERDATA) {  // [cache, ud]
-      core::remove(L, -2);                             // [ud]
+    detail::push_weak_registry(L, detail::cache_key<T>());  // [cache]
+    if (core::rawgetp(L, -1, p) == core::TUSERDATA) {       // [cache, ud]
+      core::remove(L, -2);                                  // [ud]
       return true;
     }
     core::pop(L, 2);  // drop the nil and the cache
@@ -928,26 +1064,44 @@ struct Userdata {
   // Records the userdata on top of the stack as standing for p, and leaves it
   // on top.
   static auto remember(core::State *L, T *p) -> void {
-    push_cache(L);           // [ud, cache]
-    core::pushvalue(L, -2);  // [ud, cache, ud]
+    detail::push_weak_registry(L, detail::cache_key<T>());  // [ud, cache]
+    core::pushvalue(L, -2);                                 // [ud, cache, ud]
     core::rawsetp(L, -2, p);
     core::pop(L, 1);  // [ud]
+
+    using bases = typename detail::all_bases<T>::type;
+    file_views(L, p, static_cast<bases *>(nullptr));
+  }
+
+  // Also files the userdata under each base address it can be read through, so
+  // that invalidating a Base * finds it. The box holds those sets alive, so an
+  // entry lasts exactly as long as some handle in it does.
+  template <typename... Bs>
+  static auto file_views([[maybe_unused]] core::State *L, [[maybe_unused]] T *p, Bases<Bs...> *) -> void {
+    if constexpr (sizeof...(Bs) > 0) {
+      const int ud = core::gettop(L);
+      core::createtable(L, static_cast<int>(sizeof...(Bs)), 0);  // [ud, anchors]
+      int i = 0;
+      (file_view(L, ud, ++i, detail::views_key<Bs>(), static_cast<Bs *>(p)), ...);
+      core::setiuservalue(L, ud, 2);
+    }
+  }
+
+  static auto file_view(core::State *L, int ud, int i, const void *views, const void *addr) -> void {
+    detail::push_weak_registry(L, views);              // [ud, anchors, views]
+    if (core::rawgetp(L, -1, addr) != core::TTABLE) {  // [ud, anchors, views, set?]
+      core::pop(L, 1);
+      core::createtable(L, 0, 1);
+      detail::make_weak(L, "k");
+      core::pushvalue(L, -1);
+      core::rawsetp(L, -3, addr);
+    }
+    core::pushvalue(L, ud);
+    core::pushboolean(L, 1);
+    core::rawset(L, -3);
+    core::rawseti(L, -3, i);  // anchors[i] = set
+    core::pop(L, 1);          // [ud, anchors]
   }
 };
-
-namespace detail {
-
-// Defined out of line: it needs Userdata<D>, which needs this declared.
-//
-// No recursion to worry about. push_ref re-enters the resolution, but by then
-// typeid(*p) is typeid(D) and it stops on the first comparison.
-template <typename D>
-auto push_most_derived(core::State *L, void *most_derived, const void *want) -> bool {
-  if (!Userdata<D>::reaches(want)) return false;
-  Userdata<D>::push_ref(L, static_cast<D *>(most_derived));
-  return true;
-}
-
-}  // namespace detail
 
 }  // namespace luakit

@@ -192,6 +192,9 @@ template <> struct luakit::EnumNames<Facing> {
 
 `luakit::Variadic`, as the last parameter, collects whatever else was passed.
 
+An integer that does not fit the C++ type is refused rather than wrapped, and a
+container of `std::string_view` or `const char *` takes only real strings.
+
 ## Calling Lua from C++
 
 `luakit::Function` is a Lua function held by C++. It is an ordinary parameter
@@ -253,7 +256,12 @@ same Lua object the `Creature *` did, with the derived methods and fields
 present. (That needs RTTI, which is detected; without it a base pointer stays
 the base type.) If the host has to destroy
 something a script can still reach, `Userdata<T>::invalidate` severs it: the
-next use says `used after finalization` instead of reading freed memory.
+next use says `used after finalization` instead of reading freed memory. It
+finds the handle whether the object was pushed as that class, a base of it or a
+class derived from it.
+
+A `std::shared_ptr<T>` parameter accepts only an object something already
+shares, and refuses a borrowed or owned one.
 
 ## Coroutines
 
@@ -327,11 +335,20 @@ luakit::Interpreter lua({
 ```
 
 Both arrive as an ordinary `luakit::Error`, so one bad plugin is something the
-host reports rather than something it dies of. The instruction budget is per
+host reports rather than something it dies of. The memory cap applies while Lua
+code loads or runs; the host's own writes are counted but never refused. Once
+data a script kept has filled the cap, the host has to drop it before another
+chunk will load. The instruction budget is per
 host-initiated call -- one `script`, one `Function::call`, one
 `Coroutine::resume` -- so a handler that is merely slow keeps working every
-frame and only one that never returns is stopped. It reaches coroutines a
-script creates for itself.
+frame and only one that never returns is stopped. A call back into Lua made
+while another is running shares its budget. It reaches coroutines a script
+creates for itself, and `pcall` cannot swallow it.
+
+To keep that true, a limited interpreter's `load` compiles text only, and under
+an instruction budget `setmetatable` refuses `__gc`, since finalizers cannot be
+interrupted. Time spent inside a single C function, such as a backtracking
+pattern, is not bounded.
 
 The third lever is what a chunk can see:
 
@@ -341,7 +358,10 @@ lua.script_in(env, source, "=mods/thing.lua");
 ```
 
 `make_env` returns an ordinary `Table`, so anything finer is `env.set(...)`.
-`_G` inside points at the sandbox, not at the real globals.
+`_G` inside points at the sandbox, not at the real globals. Library tables are
+copies, and `script_in` takes source only. Leave `require`, `package`,
+`dofile`, `loadfile`, `debug` and `io` out of the list: they reach outside any
+environment.
 
 `lua.memory_used()` reports what the interpreter currently holds, and
 `lua.gc()` drives collection on the host's schedule rather than Lua's --

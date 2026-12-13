@@ -7,6 +7,7 @@
 #pragma once
 
 #include "luakit/core/api.hpp"
+#include "luakit/state.hpp"
 
 #include <cstddef>
 #include <stdexcept>
@@ -61,7 +62,11 @@ inline auto call_traced(core::State *L, int nargs, int nresults) -> int {
   const int base = core::gettop(L) - nargs;  // where the function sits
   core::pushcfunction(L, traceback_handler);
   core::insert(L, base);
-  const int status = core::pcall(L, nargs, nresults, base);
+  int status = core::OK;
+  {
+    Sandboxed limits(L);
+    status = core::pcall(L, nargs, nresults, base);
+  }
   core::remove(L, base);
   return status;
 }

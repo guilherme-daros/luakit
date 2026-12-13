@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <utility>
 
 namespace luakit {
 
@@ -26,14 +27,20 @@ namespace luakit {
 //
 // Zero means unlimited, and is the default for both.
 struct Limits {
-  // Bytes of Lua-allocated memory. Enforced by the allocator, so exceeding it
+  // Bytes of Lua-allocated memory a script may bring the state to. Enforced by
+  // the allocator while Lua code is loading or running, so exceeding it
   // surfaces as an ordinary Lua error ("not enough memory") that the host
-  // catches as luakit::Error -- not as a crash.
+  // catches as luakit::Error. The host's own writes are counted but never
+  // refused: outside a protected call a refusal would abort the process.
   std::size_t memory = 0;
 
   // VM instructions per host-initiated call: one script(), one Function::call,
   // one Coroutine::resume. The budget is re-armed for each, so a handler that
-  // is slow every frame is fine and a handler that never returns is not.
+  // is slow every frame is fine and a handler that never returns is not. A call
+  // back into Lua made while another is still running shares its budget.
+  //
+  // Only Lua instructions are counted, so time spent inside one C function (a
+  // huge string.rep, a backtracking pattern) is not bounded.
   unsigned long long instructions = 0;
 };
 
@@ -58,6 +65,9 @@ struct StateHandle : std::enable_shared_from_this<StateHandle> {
 
   unsigned long long instructions = 0;  // the per-call budget, or 0
   unsigned long long left = 0;          // what is left of it
+
+  unsigned depth = 0;   // protected calls into Lua now running
+  unsigned exempt = 0;  // host operations inside one, which the cap ignores
 };
 
 namespace detail {
@@ -66,6 +76,14 @@ namespace detail {
 inline auto handle_key() noexcept -> const void * {
   static const char key = 0;
   return &key;
+}
+
+// The main thread of L's state, which lives as long as the state does.
+inline auto main_thread(core::State *L) noexcept -> core::State * {
+  core::rawgeti(L, core::REGISTRYINDEX, core::RIDX_MAINTHREAD);
+  core::State *m = core::tothread(L, -1);
+  core::pop(L, 1);
+  return m;
 }
 
 // The block for L, or null.
@@ -121,7 +139,8 @@ inline auto limited_alloc(void *ud, void *ptr, std::size_t osize, std::size_t ns
     return nullptr;
   }
 
-  if (h->memory != 0 && h->used - old + nsize > h->memory) return nullptr;
+  const bool metered = h->depth != 0 && h->exempt == 0;
+  if (metered && h->memory != 0 && nsize > old && h->used - old + nsize > h->memory) return nullptr;
 
   void *fresh = std::realloc(ptr, nsize);
   if (!fresh) return nullptr;
@@ -150,32 +169,77 @@ inline auto instruction_hook(core::State *L, core::Debug *) -> void {
   StateHandle *h = handle_ptr(L);
   if (!h || h->instructions == 0) return;
 
-  if (h->left > static_cast<unsigned long long>(k_hook_step)) {
-    h->left -= static_cast<unsigned long long>(k_hook_step);
+  const int step = core::gethookcount(L);
+  if (h->left > static_cast<unsigned long long>(step)) {
+    h->left -= static_cast<unsigned long long>(step);
+    if (step != k_hook_step) core::sethook(L, &instruction_hook, core::MASKCOUNT, k_hook_step);
     return;
   }
 
   // Spent. Raising from a hook is allowed and is the only way to stop a script
-  // that has no intention of returning. The budget is left at zero; the next
-  // arm_budget refills it, so one runaway call does not disable the plugin.
+  // that has no intention of returning. From here the hook fires on every
+  // instruction, so a script that catches the error with pcall gets no further.
+  // The next outermost call refills the budget, so one runaway call does not
+  // disable the plugin.
   h->left = 0;
+  core::sethook(L, &instruction_hook, core::MASKCOUNT, 1);
   core::aux::error(L, "luakit: instruction budget exhausted");
 }
 
-// Refills the budget and sets the hook, for one host-initiated call. Cheap
-// enough to sit at the top of every call into Lua, and a no-op when no limit
-// was asked for.
+// Marks a stretch in which Lua code runs under the interpreter's limits. It
+// goes around a protected operation only, so nothing longjmps past it.
 //
-// Per call rather than per interpreter on purpose: a tick handler that is
-// merely slow should keep working every frame, and only one that never returns
-// should be stopped.
-inline auto arm_budget(core::State *L) -> void {
-  StateHandle *h = handle_ptr(L);
-  if (!h || h->instructions == 0) return;
+// The outermost one refills the instruction budget. Per call rather than per
+// interpreter on purpose: a tick handler that is merely slow should keep
+// working every frame. A nested one shares what is left, or a script could
+// refill its own budget by having the host call back into it.
+class Sandboxed {
+ public:
+  explicit Sandboxed(core::State *L) noexcept : h_(handle_ptr(L)) {
+    if (!h_) return;
+    exempt_ = std::exchange(h_->exempt, 0U);
+    if (h_->instructions != 0) {
+      const bool outermost = h_->depth == 0;
+      if (outermost) h_->left = h_->instructions;
+      // Setting a hook restarts its count, so a nested call leaves one that is
+      // already there alone.
+      if (outermost || core::gethook(L) != &instruction_hook) {
+        core::sethook(L, &instruction_hook, core::MASKCOUNT, k_hook_step);
+      }
+    }
+    ++h_->depth;
+  }
+  ~Sandboxed() {
+    if (!h_) return;
+    --h_->depth;
+    h_->exempt = exempt_;
+  }
 
-  h->left = h->instructions;
-  core::sethook(L, &instruction_hook, core::MASKCOUNT, k_hook_step);
-}
+  Sandboxed(const Sandboxed &) = delete;
+  auto operator=(const Sandboxed &) -> Sandboxed & = delete;
+
+ private:
+  StateHandle *h_;
+  unsigned exempt_ = 0;
+};
+
+// Marks a host operation that allocates, which the memory cap must not refuse
+// even when made from inside a running script.
+class Unmetered {
+ public:
+  explicit Unmetered(core::State *L) noexcept : h_(handle_ptr(L)) {
+    if (h_) ++h_->exempt;
+  }
+  ~Unmetered() {
+    if (h_) --h_->exempt;
+  }
+
+  Unmetered(const Unmetered &) = delete;
+  auto operator=(const Unmetered &) -> Unmetered & = delete;
+
+ private:
+  StateHandle *h_;
+};
 
 }  // namespace detail
 

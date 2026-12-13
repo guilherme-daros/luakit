@@ -22,14 +22,6 @@ namespace detail {
 // Coroutine::resume and Interpreter::eval read a call's results by exactly the
 // same rules this does.
 
-// The interpreter's main thread, read out of the registry.
-inline auto main_thread(core::State *L) noexcept -> core::State * {
-  core::rawgeti(L, core::REGISTRYINDEX, core::RIDX_MAINTHREAD);
-  core::State *m = core::tothread(L, -1);
-  core::pop(L, 1);
-  return m;
-}
-
 }  // namespace detail
 
 // The other half of the binding. luakit::fn lets Lua call C++; this lets C++
@@ -101,12 +93,16 @@ class Function {
 
     ref_.push(L);
 
+    // Pushing the arguments is the host's own work, which the memory cap does
+    // not refuse: a refusal here, outside any protected call, would abort.
     // Summed rather than assumed to be one per argument: a Stack<T> reports
     // how many values it pushed, and is entitled to push more than one.
     int nargs = 0;
-    ((nargs += Stack<detail::stack_key_t<Args>>::push(L, std::forward<Args>(args))), ...);
+    {
+      detail::Unmetered host_work(L);
+      ((nargs += Stack<detail::stack_key_t<Args>>::push(L, std::forward<Args>(args))), ...);
+    }
 
-    detail::arm_budget(L);
     if (detail::call_traced(L, nargs, detail::result_count<R>) != core::OK) {
       throw detail::traced_error(L, "luakit");
     }
@@ -126,7 +122,7 @@ class Function {
   }
 
  private:
-  explicit Function(Ref r) : main_(r.valid() ? detail::main_thread(r.state()) : nullptr), ref_(std::move(r)) {}
+  explicit Function(Ref r) : main_(r.state()), ref_(std::move(r)) {}
 
   core::State *main_ = nullptr;
   Ref ref_;
