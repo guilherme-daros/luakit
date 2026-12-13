@@ -17,8 +17,12 @@ static constexpr const char *k_guard_prefix = "luakit: C++ exception: ";
 // every function handed to Lua goes through this. aux::error is called outside
 // the catch block on purpose: raising from inside longjmps away with the
 // exception still live.
+//
+// Deliberately not noexcept. MSVC implements longjmp by unwinding the stack, so
+// a Lua error raised inside F would reach a noexcept frame and call
+// std::terminate. The catch blocks are what keep C++ exceptions in.
 template <core::CFunction F>
-auto guard(core::State *L) noexcept -> int {
+auto guard(core::State *L) -> int {
   char msg[256];
   bool failed = false;
 
