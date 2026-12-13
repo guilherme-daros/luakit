@@ -129,6 +129,7 @@ install(
 # <prefix>/include instead of staying under <prefix>/lib/luakit.
 install(FILES "${CMAKE_CURRENT_LIST_DIR}/cmake/FindLua54.cmake"
               "${CMAKE_CURRENT_LIST_DIR}/cmake/luakit-embed.cmake"
+              "${CMAKE_CURRENT_LIST_DIR}/cmake/luakit-bin2c.cmake"
               "${CMAKE_CURRENT_LIST_DIR}/luakit/embedded_stub.hpp.in"
         DESTINATION "${LUAKIT_CMAKE_DIR}")
 

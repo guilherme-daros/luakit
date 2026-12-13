@@ -78,15 +78,12 @@ function(luakit_embed_script)
     set(input "${LES_SCRIPT}")
   endif()
 
-  # xxd is only looked for when something is actually being embedded, so a
-  # build that loads from disk does not require it to be installed.
-  find_program(LUAKIT_XXD_EXECUTABLE NAMES xxd REQUIRED)
-
+  set(bin2c "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/luakit-bin2c.cmake")
   add_custom_command(
     OUTPUT "${header}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${gen_dir}"
-    COMMAND "${LUAKIT_XXD_EXECUTABLE}" -i -n "${LES_NAME}" "${input}" "${header}"
-    DEPENDS "${input}"
+    COMMAND "${CMAKE_COMMAND}" "-DINPUT=${input}" "-DOUTPUT=${header}" "-DNAME=${LES_NAME}" -P "${bin2c}"
+    DEPENDS "${input}" "${bin2c}"
     COMMENT "luakit: embedding ${LES_NAME} (${LES_MODE})"
     VERBATIM)
 
@@ -195,7 +192,7 @@ function(luakit_embed_dir)
   set(content "#pragma once\n\n#include \"luakit/script.hpp\"\n\n")
   string(APPEND content "${includes}\n")
   string(APPEND content "namespace luakit {\nnamespace ${LED_NAMESPACE} {\n\n")
-  # xxd's generated arrays are plain (non-const) globals, so this table can't
+  # The generated arrays are plain (non-const) globals, so this table can't
   # be constexpr when it references them -- const is enough either way, since
   # find_script only ever reads it at runtime.
   string(APPEND content "inline const NamedScript table[] = {\n")
