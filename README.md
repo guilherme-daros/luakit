@@ -408,6 +408,11 @@ anything by hand against the `core::` layer.
 turns an exception into a Lua error. A hand-written `core::CFunction` that can
 throw needs the same wrapper.
 
+**On MSVC, build with `/EHs`, not the default `/EHsc`.** A Lua error unwinds
+through `extern "C"` frames, and `/EHsc` promises the compiler that cannot
+happen. The `luakit` CMake target sets this; if you add the include directory
+yourself, set it too.
+
 **A Lua error is a longjmp and skips destructors.** So `Stack<T>` splits its
 work into phases that are kept apart: `test` never raises, `check` may raise but
 builds nothing, `get` may build things but never raises. A bound call runs every

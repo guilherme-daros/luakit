@@ -30,6 +30,14 @@ add_library(luakit::luakit ALIAS luakit)
 target_compile_features(luakit INTERFACE cxx_std_20)
 target_link_libraries(luakit INTERFACE Lua54::Lua54)
 
+# MSVC runs a longjmp as an unwind, and a Lua error is a longjmp. Under the
+# default /EHsc the compiler assumes extern "C" functions never throw, omits what
+# that unwind needs, and the program aborts on the first Lua error. Not a matter
+# of taste like warnings are, so consumers inherit it.
+if(MSVC)
+  target_compile_options(luakit INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:/EHs;/EHc->")
+endif()
+
 # The warning set this repo builds its own targets with. Not INTERFACE on
 # luakit itself: a consumer chooses their own warnings, and inheriting ours
 # through a link would be presumptuous.
